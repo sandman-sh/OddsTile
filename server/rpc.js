@@ -1,3 +1,5 @@
+import { clientAddress, requestOrigin } from './auth.js';
+
 const devnet = 'https://api.devnet.solana.com';
 const genesis = 'EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG';
 const readers = new Set(['getTokenAccountsByOwner', 'getProgramAccounts', 'getAccountInfo', 'getMultipleAccounts', 'getTransaction', 'getSignaturesForAddress', 'getLatestBlockhash', 'getSignatureStatuses', 'getBlockHeight', 'getGenesisHash']);
@@ -23,7 +25,6 @@ export function rpcMiddleware({ authenticated, origin = process.env.ODDSTILE_ORI
   const rpcUrl = new URL(endpoint || devnet);
   if (rpcUrl.protocol !== 'https:') throw new Error('ODDSTILE_DEVNET_RPC must use HTTPS.');
   const selected = !endpoint ? 'Public Solana' : ({ helius: 'Helius', orbitflare: 'OrbitFlare' }[provider] || 'Custom devnet RPC');
-  const siteOrigin = origin ? new URL(origin).origin : null;
   const quotas = new Map();
   let check;
 
@@ -82,15 +83,15 @@ export function rpcMiddleware({ authenticated, origin = process.env.ODDSTILE_ORI
     }
     if (pathname !== '/api/solana' || request.method !== 'POST') return respond(response, 405, { error: 'Unsupported RPC request.' });
     const inbound = request.headers.origin;
-    const expected = siteOrigin || `${request.socket.encrypted ? 'https' : 'http'}://${request.headers.host}`;
+    const expected = requestOrigin(request, origin);
     if (inbound && inbound !== expected) return respond(response, 403, { error: 'This RPC is for OddsTile pages.' });
     const payload = await read(request);
     const batch = Array.isArray(payload) ? payload : [payload];
     if (!batch.length || batch.length > 12 || !batch.every(valid)) return respond(response, 400, { error: 'Unsupported or oversized RPC request.' });
-    if (batch.some((call) => call.method === 'sendTransaction') && (batch.length !== 1 || inbound !== expected || !authenticated?.(request))) {
+    if (batch.some((call) => call.method === 'sendTransaction') && (batch.length !== 1 || inbound !== expected || !await authenticated?.(request))) {
       return respond(response, 401, { error: 'Sign in to submit a transaction.' });
     }
-    if (limited(request.socket.remoteAddress || 'unknown', batch.length)) return respond(response, 429, { error: 'OddsTile RPC rate limit reached.' });
+    if (limited(clientAddress(request), batch.length)) return respond(response, 429, { error: 'OddsTile RPC rate limit reached.' });
     await verifyCluster();
     const calls = batch.map(({ jsonrpc, id, method, params }) => ({ jsonrpc, id, method, params }));
     const { status, result } = await forward(Array.isArray(payload) ? calls : calls[0]);
@@ -110,7 +111,7 @@ export function rpcMiddleware({ authenticated, origin = process.env.ODDSTILE_ORI
   return (request, response, next) => {
     const pathname = (request.url || '').split('?')[0];
     if (!['/api/solana', '/api/solana/status'].includes(pathname)) return next();
-    handle(request, response, pathname).catch(() => {
+    return handle(request, response, pathname).catch(() => {
       if (!response.headersSent) respond(response, 502, { error: 'The devnet RPC could not be reached or verified.' });
     });
   };

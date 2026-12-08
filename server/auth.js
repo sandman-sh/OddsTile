@@ -1,8 +1,7 @@
 import { createHash, createPublicKey, randomBytes, verify } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { resolve } from 'node:path';
 import { PublicKey } from '@solana/web3.js';
+import { prepareDatabase } from './database.js';
 
 const lifetime = 7 * 24 * 60 * 60;
 const cookieName = 'oddstile_session';
@@ -11,6 +10,17 @@ const nonceAge = 5 * 60;
 const hashToken = (value) => createHash('sha256').update(value).digest('hex');
 
 export function httpError(status, message) { return Object.assign(new Error(message), { status }); }
+
+export function requestOrigin(request, configured) {
+  if (configured) return new URL(configured).origin;
+  const protocol = request.socket.encrypted || process.env.VERCEL === '1' ? 'https' : 'http';
+  return `${protocol}://${request.headers.host}`;
+}
+
+export function clientAddress(request) {
+  const forwarded = process.env.VERCEL === '1' && request.headers['x-vercel-forwarded-for'];
+  return (typeof forwarded === 'string' && forwarded.split(',')[0].trim()) || request.socket.remoteAddress || 'unknown';
+}
 
 export function reply(response, status, body) {
   response.writeHead(status, {
@@ -55,13 +65,8 @@ export function verifyWalletSignature(address, message, encoded) {
   return verify(null, Buffer.from(message), publicKey, signature);
 }
 
-export function authMiddleware({ database = process.env.ODDSTILE_AUTH_DB || resolve('.data', 'accounts.sqlite'), publicOrigin = process.env.ODDSTILE_ORIGIN } = {}) {
-  if (database !== ':memory:') mkdirSync(dirname(database), { recursive: true, mode: 0o700 });
-  const db = new DatabaseSync(database);
-  db.exec(`
-    PRAGMA journal_mode = WAL;
-    PRAGMA busy_timeout = 4000;
-    PRAGMA foreign_keys = ON;
+export function authMiddleware({ database = process.env.ODDSTILE_AUTH_DB || resolve('.data', 'accounts.sqlite'), connect, publicOrigin = process.env.ODDSTILE_ORIGIN } = {}) {
+  const query = prepareDatabase(database, connect, `
     CREATE TABLE IF NOT EXISTS wallet_sessions (
       hash TEXT PRIMARY KEY, address TEXT NOT NULL, expires_at INTEGER NOT NULL
     );
@@ -70,15 +75,14 @@ export function authMiddleware({ database = process.env.ODDSTILE_AUTH_DB || reso
       message TEXT NOT NULL, expires_at INTEGER NOT NULL
     );
   `);
-  const configured = publicOrigin ? new URL(publicOrigin).origin : null;
   const attempts = new Map();
-  const getSession = db.prepare('SELECT address AS id FROM wallet_sessions WHERE hash = ? AND expires_at > ?');
-  const addSession = db.prepare('INSERT INTO wallet_sessions VALUES (?, ?, ?)');
-  const deleteSession = db.prepare('DELETE FROM wallet_sessions WHERE hash = ?');
-  const deleteExpired = db.prepare('DELETE FROM wallet_sessions WHERE expires_at <= ?');
-  const addNonce = db.prepare('INSERT INTO wallet_nonces VALUES (?, ?, ?, ?, ?)');
-  const takeNonce = db.prepare('DELETE FROM wallet_nonces WHERE hash = ? AND expires_at > ? RETURNING *');
-  const clearNonces = db.prepare('DELETE FROM wallet_nonces WHERE expires_at <= ?');
+  const getSession = query('SELECT address AS id FROM wallet_sessions WHERE hash = ? AND expires_at > ?');
+  const addSession = query('INSERT INTO wallet_sessions VALUES (?, ?, ?)');
+  const deleteSession = query('DELETE FROM wallet_sessions WHERE hash = ?');
+  const deleteExpired = query('DELETE FROM wallet_sessions WHERE expires_at <= ?');
+  const addNonce = query('INSERT INTO wallet_nonces VALUES (?, ?, ?, ?, ?)');
+  const takeNonce = query('DELETE FROM wallet_nonces WHERE hash = ? AND expires_at > ? RETURNING *');
+  const clearNonces = query('DELETE FROM wallet_nonces WHERE expires_at <= ?');
 
   function limitAttempts(ip) {
     const now = Date.now();
@@ -89,16 +93,16 @@ export function authMiddleware({ database = process.env.ODDSTILE_AUTH_DB || reso
   }
 
   function cookie(request, token, age, name = cookieName) {
-    const secure = request.socket.encrypted || configured?.startsWith('https:');
+    const secure = requestOrigin(request, publicOrigin).startsWith('https:');
     return `${name}=${token}; Max-Age=${age}; Path=/; HttpOnly; SameSite=Lax${secure ? '; Secure' : ''}`;
   }
 
-  function beginSession(request, response, account) {
+  async function beginSession(request, response, account) {
     const oldSession = sessionToken(request);
     const token = randomBytes(32).toString('base64url');
-    deleteExpired.run(Date.now());
-    if (oldSession) deleteSession.run(oldSession);
-    addSession.run(hashToken(token), account.id, Date.now() + lifetime * 1000);
+    await deleteExpired.run(Date.now());
+    await addSession.run(hashToken(token), account.id, Date.now() + lifetime * 1000);
+    if (oldSession) await deleteSession.run(oldSession);
     response.setHeader('Set-Cookie', cookie(request, token, lifetime));
   }
 
@@ -106,20 +110,20 @@ export function authMiddleware({ database = process.env.ODDSTILE_AUTH_DB || reso
     const method = request.method;
     const hash = sessionToken(request);
     if (route === 'session' && method === 'GET') {
-      const account = hash && getSession.get(hash, Date.now());
+      const account = hash && await getSession.get(hash, Date.now());
       if (!account) throw httpError(401, 'Sign in to open OddsTile.');
       return reply(response, 200, { account });
     }
     if (!['nonce', 'verify', 'logout'].includes(route)) throw httpError(404, 'Account endpoint unavailable.');
     if (method !== 'POST') throw httpError(405, 'Use POST for this account action.');
-    const origin = configured || `${request.socket.encrypted ? 'https' : 'http'}://${request.headers.host}`;
+    const origin = requestOrigin(request, publicOrigin);
     if (request.headers.origin !== origin) throw httpError(403, 'Open OddsTile in its own tab and try again.');
     if (route === 'logout') {
-      if (hash) deleteSession.run(hash);
+      if (hash) await deleteSession.run(hash);
       response.setHeader('Set-Cookie', cookie(request, '', 0));
       return reply(response, 200, { account: null });
     }
-    limitAttempts(request.socket.remoteAddress || 'unknown');
+    limitAttempts(clientAddress(request));
     const body = await readBody(request);
     walletKey(body?.address);
     const nonceCookie = 'oddstile_nonce';
@@ -129,18 +133,19 @@ export function authMiddleware({ database = process.env.ODDSTILE_AUTH_DB || reso
       const issued = Date.now();
       const expires = issued + nonceAge * 1000;
       const message = `${new URL(origin).host} wants you to sign in with your Solana account:\n${body.address}\n\nSign in to OddsTile.\n\nURI: ${origin}\nVersion: 1\nChain ID: devnet\nNonce: ${nonce}\nIssued At: ${new Date(issued).toISOString()}\nExpiration Time: ${new Date(expires).toISOString()}`;
-      clearNonces.run(issued);
-      addNonce.run(hashToken(token), body.address, origin, message, expires);
+      await clearNonces.run(issued);
+      await addNonce.run(hashToken(token), body.address, origin, message, expires);
       response.setHeader('Set-Cookie', cookie(request, token, nonceAge, nonceCookie));
       return reply(response, 200, { message });
     }
-    const nonce = takeNonce.get(sessionToken(request, nonceCookie) || '', Date.now());
+    const nonceHash = sessionToken(request, nonceCookie);
+    const nonce = nonceHash && await takeNonce.get(nonceHash, Date.now());
     if (!nonce || nonce.address !== body.address || nonce.origin !== origin)
       throw httpError(401, 'Request a fresh wallet signature to sign in.');
     if (!verifyWalletSignature(body.address, nonce.message, body.signature))
       throw httpError(401, 'The wallet signature could not be verified.');
     const account = { id: body.address };
-    beginSession(request, response, account);
+    await beginSession(request, response, account);
     response.setHeader('Set-Cookie', [response.getHeader('Set-Cookie'), cookie(request, '', 0, nonceCookie)]);
     reply(response, 200, { account });
   }
@@ -148,7 +153,7 @@ export function authMiddleware({ database = process.env.ODDSTILE_AUTH_DB || reso
   const middleware = (request, response, next) => {
     const match = /^\/api\/auth\/([^/?]+)(?:\?.*)?$/.exec(request.url || '');
     if (!match) return next();
-    handle(request, response, match[1]).catch((error) => {
+    return handle(request, response, match[1]).catch((error) => {
       if (!error.status) console.error('OddsTile account request failed:', error.code || error.name);
       if (!response.headersSent) reply(response, error.status || 500, { error: error.status ? error.message : 'The account service is temporarily unavailable.' });
     });
@@ -157,6 +162,6 @@ export function authMiddleware({ database = process.env.ODDSTILE_AUTH_DB || reso
     const hash = sessionToken(request);
     return hash ? getSession.get(hash, Date.now()) : null;
   };
-  middleware.authenticated = (request) => Boolean(middleware.identity(request));
+  middleware.authenticated = async (request) => Boolean(await middleware.identity(request));
   return middleware;
 }

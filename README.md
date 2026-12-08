@@ -74,6 +74,8 @@ Copy [`.env.example`](.env.example) to `.env` when you need to override the defa
 
 For a hosted instance, use a public HTTPS origin and persistent storage for the SQLite file. The [Dockerfile](Dockerfile) builds the same app and uses `/app/.data` for persistent storage. Confirm the selected RPC at `/api/solana/status`.
 
+On **Vercel**, connect a Turso database to the project for the Production environment, then deploy. The integration sets `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN` for the API function. Use a separate database if enabling wallet sign-in on preview deployments. With a fresh browser, `/api/auth/session` should return `401` with a JSON response. Then sign a wallet message and confirm the account stays signed in after reloading. [Turso on Vercel](https://vercel.com/marketplace/tursocloud/database)
+
 ## Verification
 
 ```sh

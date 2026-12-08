@@ -1,15 +1,13 @@
 import { defineConfig, loadEnv } from 'vite';
 import react from '@vitejs/plugin-react';
-import { authMiddleware } from './server/auth.js';
-import { featuresMiddleware } from './server/features.js';
-import { rpcMiddleware } from './server/rpc.js';
+import { apiMiddleware } from './server/api.js';
 
 function setup(server) {
   const env = loadEnv(server.config.mode, server.config.envDir, 'ODDSTILE_');
-  const auth = authMiddleware({ database: env.ODDSTILE_AUTH_DB, publicOrigin: env.ODDSTILE_ORIGIN });
-  server.middlewares.use(auth);
-  server.middlewares.use(featuresMiddleware({ identity: auth.identity, database: env.ODDSTILE_AUTH_DB, origin: env.ODDSTILE_ORIGIN, endpoint: env.ODDSTILE_DEVNET_RPC }));
-  server.middlewares.use(rpcMiddleware({ authenticated: auth.authenticated, origin: env.ODDSTILE_ORIGIN, endpoint: env.ODDSTILE_DEVNET_RPC, provider: env.ODDSTILE_RPC_PROVIDER }));
+  server.middlewares.use(apiMiddleware({
+    database: env.ODDSTILE_AUTH_DB, origin: env.ODDSTILE_ORIGIN,
+    endpoint: env.ODDSTILE_DEVNET_RPC, provider: env.ODDSTILE_RPC_PROVIDER,
+  }));
 }
 
 const accounts = {
