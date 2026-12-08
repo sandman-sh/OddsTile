@@ -35,7 +35,7 @@ export default async function handler(request, response) {
     console.error('OddsTile function failed:', code);
     if (!response.headersSent) {
       response.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-      response.end(JSON.stringify({ error: 'The OddsTile API is temporarily unavailable.', code }));
+      response.end(JSON.stringify({ error: 'The OddsTile API is temporarily unavailable.' }));
     }
   }
 }
